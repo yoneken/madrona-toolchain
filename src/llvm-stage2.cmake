@@ -5,6 +5,24 @@ set(LLVM_TARGETS_TO_BUILD "AArch64;X86" CACHE STRING "")
 set(LLVM_INSTALL_TOOLCHAIN_ONLY ON CACHE BOOL "")
 set(LLVM_CREATE_XCODE_TOOLCHAIN ON CACHE BOOL "")
 
+# On ARM64 Linux, build compiler-rt builtins only and disable sanitizer-style runtimes
+if (NOT APPLE AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|ARM64")
+    # Ensure only libcxx-related runtimes + compiler-rt builtins are enabled
+    set(LLVM_ENABLE_RUNTIMES "compiler-rt;libcxx;libcxxabi;libunwind" CACHE STRING "" FORCE)
+    set(LLVM_RUNTIME_TARGETS "" CACHE STRING "" FORCE)
+    # Ensure libunwind builds both shared and static so clang's implicit -lunwind links succeed
+    set(LIBUNWIND_ENABLE_SHARED ON CACHE BOOL "" FORCE)
+    set(LIBUNWIND_ENABLE_STATIC ON CACHE BOOL "" FORCE)
+    # Re-enable compiler-rt builtins (required for libclang_rt.builtins.a)
+    set(COMPILER_RT_BUILD ON CACHE BOOL "" FORCE)
+    set(COMPILER_RT_BUILD_BUILTINS ON CACHE BOOL "" FORCE)
+    set(COMPILER_RT_BUILD_SANITIZERS OFF CACHE BOOL "" FORCE)
+    set(COMPILER_RT_BUILD_XRAY OFF CACHE BOOL "" FORCE)
+    set(COMPILER_RT_BUILD_PROFILE OFF CACHE BOOL "" FORCE)
+    set(COMPILER_RT_BUILD_MEMPROF OFF CACHE BOOL "" FORCE)
+    set(COMPILER_RT_ENABLE_EXPERIMENTAL OFF CACHE BOOL "" FORCE)
+endif()
+
 # Slows down clang startup quite a bit
 #set(LLVM_BUILD_LLVM_DYLIB ON CACHE BOOL "")
 #set(LLVM_LINK_LLVM_DYLIB ON CACHE BOOL "")
@@ -68,11 +86,13 @@ set(LLVM_DISTRIBUTION_COMPONENTS
     clang-tidy
     clangd
     find-all-symbols
-    builtins
-    runtimes
     Remarks
-    compiler-rt
+    builtins
     ${LLVM_TOOLCHAIN_TOOLS}
-
     CACHE STRING ""
 )
+
+# On ARM64 we intentionally rely only on libcxx runtimes (set earlier). If
+# compiler-rt should be excluded, its build flags are already disabled; we
+# avoid generator expressions here because they produce invalid component
+# names for distribution logic.

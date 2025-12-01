@@ -132,6 +132,26 @@ FetchContent_Declare(llvm_project
 )
 FetchContent_MakeAvailable(llvm_project)
 
+# ARM64 Linux: Patch compiler-rt sanitizer file to avoid incomplete struct termio usage.
+if (MADRONA_LINUX AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|ARM64")
+    set(SAN_LIMITS_FILE "${llvm_project_SOURCE_DIR}/compiler-rt/lib/sanitizer_common/sanitizer_platform_limits_posix.cpp")
+    if (EXISTS "${SAN_LIMITS_FILE}")
+        file(READ "${SAN_LIMITS_FILE}" _san_limits_content)
+        if (_san_limits_content MATCHES "MADRONA_ARM64_TERMIO_GUARD")
+            message(STATUS "compiler-rt termio guard already applied.")
+        else()
+            set(_san_limits_replacement "#if SANITIZER_GLIBC || SANITIZER_ANDROID\n#  if defined(__aarch64__)\n  unsigned struct_termio_sz = 0; // MADRONA_ARM64_TERMIO_GUARD\n#  else\n  unsigned struct_termio_sz = sizeof(struct termio);\n#  endif\n#endif")
+            string(REPLACE "unsigned struct_termio_sz = sizeof(struct termio);" "${_san_limits_replacement}" _san_limits_patched "${_san_limits_content}")
+            if (NOT _san_limits_content STREQUAL _san_limits_patched)
+                message(STATUS "Patched sanitizer_platform_limits_posix.cpp to guard struct termio on ARM64.")
+                file(WRITE "${SAN_LIMITS_FILE}" "${_san_limits_patched}")
+            else()
+                message(WARNING "Expected pattern not found when patching struct termio usage in compiler-rt.")
+            endif()
+        endif()
+    endif()
+endif()
+
 set(LLVM_TOOLCHAIN_PREFIX "${CMAKE_CURRENT_BINARY_DIR}/toolchain")
 set(LLVM_TOOLCHAIN_BUILD "${LLVM_TOOLCHAIN_PREFIX}/build")
 set(LLVM_TOOLCHAIN_INSTALL "${LLVM_TOOLCHAIN_PREFIX}/install")
@@ -180,6 +200,18 @@ list(APPEND LLVM_TOOLCHAIN_ARGS
     "-C ${CMAKE_CURRENT_LIST_DIR}/llvm-stage1.cmake"
 )
 
+# On some aarch64 Linux distributions, compiler-rt's sanitizer limits code
+# references legacy struct termio definitions that may be absent, causing
+# build failures. Disable building sanitizer-related runtimes when on aarch64.
+if (MADRONA_LINUX AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|ARM64")
+    list(APPEND LLVM_TOOLCHAIN_ARGS
+        "-DCOMPILER_RT_BUILD_SANITIZERS=OFF"
+        "-DCOMPILER_RT_BUILD_XRAY=OFF"
+        "-DCOMPILER_RT_BUILD_PROFILE=OFF"
+        "-DCOMPILER_RT_BUILD_MEMPROF=OFF"
+    )
+endif()
+
 if (MADRONA_X64 AND MADRONA_LINUX)
     # Force to pc-linux as opposed to unknown-linux
     LIST(APPEND LLVM_TOOLCHAIN_ARGS 
@@ -224,25 +256,36 @@ else()
     )
 endif()
 
+find_program(NINJA_EXECUTABLE ninja)
+if (NINJA_EXECUTABLE)
+    set(LLVM_TOOLCHAIN_GENERATOR "Ninja")
+    set(LLVM_TOOLCHAIN_BUILD_CMD ${NINJA_EXECUTABLE} -C "${LLVM_TOOLCHAIN_BUILD}" stage2-distribution)
+    set(LLVM_TOOLCHAIN_INSTALL_CMD ${NINJA_EXECUTABLE} -C "${LLVM_TOOLCHAIN_BUILD}" ${LLVM_INSTALL_TARGETS})
+else()
+    message(WARNING "Ninja not found; falling back to ${CMAKE_GENERATOR} for llvm_toolchain build")
+    set(LLVM_TOOLCHAIN_GENERATOR "${CMAKE_GENERATOR}")
+    set(LLVM_TOOLCHAIN_BUILD_CMD ${CMAKE_COMMAND} --build "${LLVM_TOOLCHAIN_BUILD}" --target stage2-distribution --parallel)
+    set(LLVM_TOOLCHAIN_INSTALL_CMD ${CMAKE_COMMAND} --build "${LLVM_TOOLCHAIN_BUILD}" --target ${LLVM_INSTALL_TARGETS} --parallel)
+endif()
+
 # There seems to be a race condition in the clang bootstrap process due to
-# improper dependencies in LLVM's internal use of ExternalProject_Add. 
-# Forcing the generator to Ninja  fixes it because Ninja can't work on
-# multiple ExternalProjects in parallel
+# improper dependencies in LLVM's internal use of ExternalProject_Add.
+# Forcing the generator to Ninja fixes it because Ninja can't work on
+# multiple ExternalProjects in parallel. When Ninja is unavailable, we fall
+# back to the top-level generator.
 ExternalProject_Add(llvm_toolchain
     DEPENDS zstd zlib ncurses
     SOURCE_DIR "${llvm_project_SOURCE_DIR}"
     PREFIX "${LLVM_TOOLCHAIN_PREFIX}"
     BINARY_DIR "${LLVM_TOOLCHAIN_BUILD}"
     INSTALL_DIR "${LLVM_TOOLCHAIN_INSTALL}"
-    CMAKE_GENERATOR Ninja
+    CMAKE_GENERATOR ${LLVM_TOOLCHAIN_GENERATOR}
     CMAKE_ARGS
         ${LLVM_COMMON_ARGS}
         ${LLVM_TOOLCHAIN_ARGS}
     SOURCE_SUBDIR llvm
-    BUILD_COMMAND
-        ninja -C "${LLVM_TOOLCHAIN_BUILD}" stage2-distribution
-    INSTALL_COMMAND 
-        ninja -C "${LLVM_TOOLCHAIN_BUILD}" ${LLVM_INSTALL_TARGETS}
+    BUILD_COMMAND ${LLVM_TOOLCHAIN_BUILD_CMD}
+    INSTALL_COMMAND ${LLVM_TOOLCHAIN_INSTALL_CMD}
 )
 
 install(DIRECTORY ${LLVM_TOOLCHAIN_INSTALL}/
@@ -260,6 +303,13 @@ set(NEW_C_COMPILER "${TOOLCHAIN_PATH}/bin/clang")
 set(NEW_CXX_COMPILER "${TOOLCHAIN_PATH}/bin/clang++")
 
 set(LIBCXX_COMMON_ARGS ${LLVM_COMMON_ARGS})
+set(LIBCXX_LINKER_FLAGS "-nostdlib++")
+if (MADRONA_LINUX AND CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|AARCH64|ARM64")
+    # Stage2 libunwind lives in the build tree; add it to the linker search path
+    set(LIBUNWIND_LIB_DIR "${LLVM_TOOLCHAIN_BUILD}/lib/aarch64-unknown-linux-gnu")
+    set(LIBCXX_LINKER_FLAGS "${LIBCXX_LINKER_FLAGS} -L${LIBUNWIND_LIB_DIR} -Wl,-rpath,${LIBUNWIND_LIB_DIR}")
+endif()
+
 list(APPEND LIBCXX_COMMON_ARGS
     "-DCMAKE_OSX_ARCHITECTURES=${EXT_OSX_ARCHITECTURES}"
     "-DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}"
@@ -269,9 +319,9 @@ list(APPEND LIBCXX_COMMON_ARGS
     "-DCMAKE_CXX_COMPILER=${NEW_CXX_COMPILER}"
     "-DCMAKE_C_FLAGS=${LLVM_C_FLAGS} -nostdlib++ -nostdinc++"
     "-DCMAKE_CXX_FLAGS=${LLVM_CXX_FLAGS} -nostdlib++ -nostdinc++"
-    "-DCMAKE_EXE_LINKER_FLAGS=-nostdlib++"
-    "-DCMAKE_SHARED_LINKER_FLAGS=-nostdlib++"
-    "-DCMAKE_MODULE_LINKER_FLAGS=-nostdlib++"
+    "-DCMAKE_EXE_LINKER_FLAGS=${LIBCXX_LINKER_FLAGS}"
+    "-DCMAKE_SHARED_LINKER_FLAGS=${LIBCXX_LINKER_FLAGS}"
+    "-DCMAKE_MODULE_LINKER_FLAGS=${LIBCXX_LINKER_FLAGS}"
     -C "${CMAKE_CURRENT_LIST_DIR}/libcxx-common.cmake"
 )
 
